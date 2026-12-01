@@ -42,3 +42,52 @@ export function isUrl(string) {
     return false;
   }
 }
+
+/**
+ * Combine Android/OS share_target text fields without duplicating URLs or filenames.
+ */
+export function buildSharedText({ title = '', text = '', url = '', fileNames = [] } = {}) {
+  const lowerFileNames = new Set(
+    fileNames.filter(Boolean).map((n) => n.trim().toLowerCase())
+  );
+
+  const clean = (val) => {
+    const trimmed = (val || '').trim();
+    if (!trimmed) return '';
+    if (lowerFileNames.has(trimmed.toLowerCase())) return '';
+    return trimmed;
+  };
+
+  const cleanTitle = clean(title);
+  const cleanText = clean(text);
+  const cleanUrl = clean(url);
+
+  // When sharing files, only keep explicit caption/text or URL (skip redundant title)
+  if (fileNames.length > 0) {
+    if (cleanText && cleanUrl && !cleanText.includes(cleanUrl)) {
+      return `${cleanText}\n${cleanUrl}`;
+    }
+    return cleanText || cleanUrl;
+  }
+
+  // If the shared text is purely a link (or url with no caption), keep it pure so link UI triggers
+  if (cleanUrl && !cleanText) {
+    return cleanUrl;
+  }
+  if (cleanText && isUrl(cleanText) && (!cleanUrl || cleanText === cleanUrl)) {
+    return cleanText;
+  }
+
+  const parts = [];
+  if (cleanTitle && !cleanText.includes(cleanTitle) && cleanTitle !== cleanUrl) {
+    parts.push(cleanTitle);
+  }
+  if (cleanText) {
+    parts.push(cleanText);
+  }
+  if (cleanUrl && !cleanText.includes(cleanUrl)) {
+    parts.push(cleanUrl);
+  }
+
+  return parts.join('\n').trim();
+}

@@ -103,6 +103,44 @@ fastify.post('/api/items/text', async (request, reply) => {
   return { item };
 });
 
+/**
+ * Stream a multipart file part directly to disk, persist to SQLite, and broadcast over WebSocket.
+ */
+async function saveStreamedFilePart(part, senderDevice) {
+  const originalName = part.filename || 'untitled';
+  const fileExt = path.extname(originalName) || '';
+  const id = nanoid(10);
+  const storedFileName = `${id}${fileExt}`;
+  const savePath = path.join(UPLOADS_DIR, storedFileName);
+
+  const writeStream = fs.createWriteStream(savePath);
+  await pipeline(part.file, writeStream);
+
+  const stat = fs.statSync(savePath);
+  const detectedMime = part.mimetype || mime.lookup(originalName) || 'application/octet-stream';
+
+  let itemType = 'file';
+  if (detectedMime.startsWith('image/')) {
+    itemType = 'image';
+  } else if (detectedMime.startsWith('audio/')) {
+    itemType = 'audio';
+  }
+
+  const item = dbService.addItem({
+    id,
+    type: itemType,
+    filename: storedFileName,
+    original_name: originalName,
+    mime_type: detectedMime,
+    size: stat.size,
+    sender_device: senderDevice,
+    created_at: Date.now()
+  });
+
+  broadcast('item:created', item);
+  return item;
+}
+
 // Upload files (audio recordings, images, documents, videos, etc.)
 // Uses streaming directly into a write stream -> minimal RAM consumption
 fastify.post('/api/items/upload', async (request, reply) => {
@@ -116,38 +154,7 @@ fastify.post('/api/items/upload', async (request, reply) => {
         senderDevice = part.value;
       }
     } else if (part.type === 'file') {
-      const originalName = part.filename || 'untitled';
-      const fileExt = path.extname(originalName) || '';
-      const id = nanoid(10);
-      const storedFileName = `${id}${fileExt}`;
-      const savePath = path.join(UPLOADS_DIR, storedFileName);
-
-      // Pipe streamed data directly to disk without loading into RAM
-      const writeStream = fs.createWriteStream(savePath);
-      await pipeline(part.file, writeStream);
-
-      const stat = fs.statSync(savePath);
-      const detectedMime = part.mimetype || mime.lookup(originalName) || 'application/octet-stream';
-
-      let itemType = 'file';
-      if (detectedMime.startsWith('image/')) {
-        itemType = 'image';
-      } else if (detectedMime.startsWith('audio/')) {
-        itemType = 'audio';
-      }
-
-      uploadedItem = dbService.addItem({
-        id,
-        type: itemType,
-        filename: storedFileName,
-        original_name: originalName,
-        mime_type: detectedMime,
-        size: stat.size,
-        sender_device: senderDevice,
-        created_at: Date.now()
-      });
-
-      broadcast('item:created', uploadedItem);
+      uploadedItem = await saveStreamedFilePart(part, senderDevice);
     }
   }
 
@@ -156,6 +163,43 @@ fastify.post('/api/items/upload', async (request, reply) => {
   }
 
   return { item: uploadedItem };
+});
+
+// Fallback endpoint for Web Share Target POSTs if not intercepted by Service Worker
+fastify.post('/share-target', async (request, reply) => {
+  const parts = request.parts();
+  const fields = { title: '', text: '', url: '' };
+  const uploadedFiles = [];
+
+  for await (const part of parts) {
+    if (part.type === 'field') {
+      if (part.fieldname in fields && part.value) {
+        fields[part.fieldname] = String(part.value).trim();
+      }
+    } else if (part.type === 'file' && part.filename) {
+      const item = await saveStreamedFilePart(part, 'Android Share');
+      uploadedFiles.push(item);
+    }
+  }
+
+  const fileNames = new Set(uploadedFiles.map((f) => (f.original_name || '').toLowerCase()));
+  const textParts = [fields.title, fields.text, fields.url].filter(
+    (v) => v && !fileNames.has(v.toLowerCase())
+  );
+  const combinedText = [...new Set(textParts)].join('\n').trim();
+
+  if (combinedText && (uploadedFiles.length === 0 || fields.text || fields.url)) {
+    const textItem = dbService.addItem({
+      id: nanoid(10),
+      type: 'text',
+      content: combinedText,
+      sender_device: 'Android Share',
+      created_at: Date.now()
+    });
+    broadcast('item:created', textItem);
+  }
+
+  return reply.redirect(303, '/');
 });
 
 // Delete an item

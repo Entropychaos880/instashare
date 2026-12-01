@@ -16,7 +16,10 @@ import {
   batchDeleteItems,
   fetchNetworkInfo 
 } from './utils/api';
+import { buildSharedText } from './utils/formatters';
 import { Inbox, Trash2, X, Loader2 } from 'lucide-react';
+
+let isClaimingShare = false;
 
 export function App() {
   const [items, setItems] = useState([]);
@@ -241,6 +244,83 @@ export function App() {
       .then(setNetworkInfo)
       .catch((err) => console.error('Failed to load network info:', err));
   }, []);
+
+  // Process incoming OS / WhatsApp "Share via InstaShare" intent payload
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('share_error') === '1') {
+      window.history.replaceState({}, '', '/');
+      return;
+    }
+    if (params.get('shared') !== '1' || isClaimingShare) return;
+
+    isClaimingShare = true;
+    window.history.replaceState({}, '', '/');
+
+    (async () => {
+      if (!('caches' in window)) return;
+      try {
+        const cache = await caches.open('instashare-share-temp');
+        const metaRes = await cache.match('/__shared_meta.json');
+        if (!metaRes) return;
+
+        const meta = await metaRes.json();
+        const sharedFiles = [];
+
+        if (Array.isArray(meta.files)) {
+          for (const fileInfo of meta.files) {
+            const fileRes = await cache.match(fileInfo.key);
+            if (fileRes) {
+              const blob = await fileRes.blob();
+              sharedFiles.push(
+                new File([blob], fileInfo.name, {
+                  type: fileInfo.type || blob.type || 'application/octet-stream'
+                })
+              );
+            }
+          }
+        }
+
+        // Clear temporary cache immediately so it can never double-upload
+        await caches.delete('instashare-share-temp');
+
+        const sharedText = buildSharedText({
+          title: meta.title,
+          text: meta.text,
+          url: meta.url,
+          fileNames: sharedFiles.map((f) => f.name)
+        });
+
+        setIsUploading(true);
+        const createdItems = [];
+
+        for (const file of sharedFiles) {
+          const res = await uploadFile(file, deviceName);
+          if (res?.item) createdItems.push(res.item);
+        }
+
+        if (sharedText) {
+          const res = await sendText(sharedText, deviceName);
+          if (res?.item) createdItems.push(res.item);
+        }
+
+        if (createdItems.length > 0) {
+          setItems((prev) => {
+            const existingIds = new Set(prev.map((i) => i.id));
+            const fresh = createdItems.filter((i) => !existingIds.has(i.id));
+            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+          });
+          scrollToBottom(true);
+        }
+      } catch (err) {
+        console.error('Failed to process shared items:', err);
+        alert('Failed to receive shared content: ' + err.message);
+      } finally {
+        setIsUploading(false);
+        isClaimingShare = false;
+      }
+    })();
+  }, [deviceName, scrollToBottom]);
 
   // Send Text Note with guaranteed smooth scroll
   const handleSendText = async (text) => {
